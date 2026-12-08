@@ -4,7 +4,6 @@ Vision output is stored as observations. Predictive probabilities are withheld
 until enough user-owned, outcome-labelled chart analyses exist.
 """
 import io
-import time
 import json
 import logging
 import os
@@ -19,8 +18,6 @@ from werkzeug.utils import secure_filename
 from app import db
 from app.models import Trade
 from app.ai.models import AIChartAnalysis
-from app.ai.trade_plan import normalise_trade_plan
-from app.ai.session_context import classify_session
 
 logger = logging.getLogger(__name__)
 TIMEFRAMES = ("4H", "1H", "30M", "15M")
@@ -49,14 +46,12 @@ def _image_from_upload(upload):
         image = Image.open(io.BytesIO(raw))
         image.verify()
         image = Image.open(io.BytesIO(raw)).convert("RGB")
-        # Smaller images upload/process much faster and avoid Gemini 504 timeouts.
-        image.thumbnail((1600, 1600))
     except Exception as exc:
         raise ValueError("One of the uploaded files is not a valid image.") from exc
     return filename, raw, image
 
 
-def _normalise_analysis(data, reference_price=None, symbol=""):
+def _normalise_analysis(data):
     """Constrain model output to stable, numeric fields used by learning."""
     if not isinstance(data, dict):
         raise ValueError("The vision model returned an invalid analysis.")
@@ -93,9 +88,6 @@ def _normalise_analysis(data, reference_price=None, symbol=""):
         "risk_notes": _string_list(data.get("risk_notes")),
         "chart_readability": str(data.get("chart_readability", "unknown"))[:100],
     }
-    # Entry / stop / take-profit (or a pending order when the call is WAIT), checked for sane geometry.
-    result["trade_plan"] = normalise_trade_plan(data.get("trade_plan"), result["setup_direction"],
-                                                reference_price=reference_price, symbol=symbol)
     return result
 
 
@@ -115,7 +107,7 @@ def _string_list(value):
     return [str(x)[:250] for x in value[:12]]
 
 
-def analyse_four_timeframes(user_id, symbol, uploads, direction=None, trade_id=None, current_price=None, entry_time=None):
+def analyse_four_timeframes(user_id, symbol, uploads, direction=None, trade_id=None):
     """Analyse and persist one set of 4 timeframe screenshots."""
     symbol = re.sub(r"[^A-Za-z0-9._/-]", "", (symbol or "").upper())[:20]
     if not symbol:
@@ -133,20 +125,6 @@ def analyse_four_timeframes(user_id, symbol, uploads, direction=None, trade_id=N
             raise ValueError("The selected trade was not found in your journal.")
         if trade.symbol.upper() != symbol:
             raise ValueError("The chart symbol must match the linked journal trade.")
-
-    # Reference price: the one you typed wins; otherwise the linked trade's entry. Used to catch misread price axes.
-    try:
-        reference_price = float(current_price) if current_price not in (None, "") else None
-    except (TypeError, ValueError):
-        raise ValueError("Current price must be a number.")
-    if reference_price is not None and reference_price <= 0:
-        raise ValueError("Current price must be a positive number.")
-    if reference_price is None and trade is not None:
-        reference_price = trade.entry_price
-
-    # Session: the planned entry time you typed, else the linked trade's entry time (journal clock -> UTC via config).
-    session = classify_session(entry_time or (trade.entry_time if trade is not None else None),
-                               current_app.config.get("JOURNAL_UTC_OFFSET_HOURS", 0))
 
     image_payloads, image_rows = [], {}
     for tf in TIMEFRAMES:
@@ -194,73 +172,23 @@ Return ONLY valid JSON with this schema:
  },
  "confluences":["..."],"conflicts":["..."],
  "invalidation":"...", "summary":"...", "risk_notes":["..."],
- "chart_readability":"clear|mixed|poor",
- "trade_plan":{
-  "current_price":0.0,
-  "order_type":"market|buy_limit|sell_limit|buy_stop|sell_stop|none",
-  "entry":0.0,"stop_loss":0.0,"take_profit":0.0,
-  "trigger":"what must happen before this order is valid / when to place it",
-  "expiry":"when to cancel the order if it has not filled",
-  "rationale":"why these three levels"
- }
+ "chart_readability":"clear|mixed|poor"
 }
-TRADE PLAN RULES (follow exactly):
-- If setup_direction is BUY or SELL: order_type is "market" (entry = the last visible
-  15M close / current price) unless the best entry is clearly a retest of an order block or
-  FVG, in which case use the same-side limit order ("buy_limit" for BUY, "sell_limit" for SELL).
-- If setup_direction is WAIT: you MUST propose the most probable PENDING order for when the
-  setup completes (buy_limit/sell_limit at an order block or FVG, or buy_stop/sell_stop at a
-  structure break), with entry, stop_loss and take_profit, plus the trigger and expiry.
-  Never use "market" with WAIT.
-- Read every price from the price axis or the labels printed on the charts. Interpolate
-  between axis ticks if needed. If prices are not readable, set order_type to "none" and
-  leave the numbers null; never guess or invent levels.
-- stop_loss goes just beyond the invalidation level (sweep extreme or the order block /
-  structure that, if broken, kills the idea). take_profit goes at the next opposing
-  liquidity pool or swing. A BUY needs stop_loss < entry < take_profit; a SELL needs
-  take_profit < entry < stop_loss. A buy_limit is below the current price, a sell_limit above,
-  a buy_stop above, a sell_stop below.
-- Aim for at least 1:1.5 reward-to-risk; if the structure cannot offer it, say so in
-  rationale and in risk_notes instead of stretching the take profit.
-- current_price must be the last visible close on the 15M chart.
 For each numeric feature use a score from 0 (very poor/absent) to 1 (strong).
 Do not interpret these feature scores as a win probability. session_quality must
 be 0.5 unless the trading session/time is actually provided.
 """
     model = _gemini_model()
-    ref_note = (f" The current price is {reference_price}; your prices must be consistent with it."
-                if reference_price else "")
-    session_note = (f" Planned entry time: {session['utc_time']} ({session['label']}). Use it for session context."
-                    if session else "")
-    content = [prompt, f"Instrument: {symbol}. User's intended direction: {direction or 'not specified'}.{ref_note}{session_note}"]
+    content = [prompt, f"Instrument: {symbol}. User's intended direction: {direction or 'not specified'}."]
     for tf, image in image_payloads:
         content.extend([f"{tf} timeframe chart:", image])
-    # Keep this request bounded. Retrying three times at 150 seconds can leave a
-    # synchronous PythonAnywhere/uWSGI request spinning for several minutes.
-    # A single bounded request returns control to the user predictably.
-    timeout_seconds = max(15, min(int(current_app.config.get("GEMINI_TIMEOUT", 60)), 90))
-    try:
-        response = model.generate_content(
-            content,
-            generation_config={"temperature": 0.1, "response_mime_type": "application/json"},
-            request_options={"timeout": timeout_seconds},
-        )
-    except Exception as exc:
-        logger.exception("Gemini chart analysis request failed for %s", symbol)
-        name = type(exc).__name__
-        if name in ("DeadlineExceeded", "ServiceUnavailable", "InternalServerError", "ResourceExhausted"):
-            raise RuntimeError(
-                "The AI chart analysis service did not respond in time. "
-                "Please retry with smaller screenshots or try again shortly."
-            ) from exc
-        raise
+    response = model.generate_content(
+        content,
+        generation_config={"temperature": 0.1, "response_mime_type": "application/json"},
+    )
     text = (getattr(response, "text", "") or "").strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I)
-    parsed = _normalise_analysis(json.loads(text), reference_price=reference_price, symbol=symbol)
-
-    if session:   # a known entry time replaces the model's "unknown" 0.5 with a rule-of-thumb session score
-        parsed["session"] = session
-        parsed["features"]["session_quality"] = session["score"]
+    parsed = _normalise_analysis(json.loads(text))
 
     record = AIChartAnalysis(
         user_id=user_id,
@@ -269,7 +197,7 @@ be 0.5 unless the trading session/time is actually provided.
         direction=(direction or parsed["setup_direction"] or "").upper()[:8],
         analysis_json=json.dumps(parsed),
         image_files_json=json.dumps(image_rows),
-        outcome_label=(1 if trade.pnl > 0 else 0 if trade.pnl < 0 else None) if trade and trade.pnl is not None else None,
+        outcome_label=(1 if trade.pnl > 0 else 0) if trade and trade.pnl is not None else None,
     )
     db.session.add(record)
     db.session.commit()
@@ -321,7 +249,7 @@ def learn_chart_outcomes(user_id):
         f"{row.trade_id}:{row.outcome_label}:{row.id}" for row in rows
     )
     fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
-    model_dir = current_app.config.get("AI_MODEL_DIR") or os.path.join(current_app.instance_path, "ai_models")
+    model_dir = current_app.config.get("AI_MODEL_DIR", "/tmp/forex_ai_models")
     os.makedirs(model_dir, exist_ok=True)
     model_path = os.path.join(model_dir, f"user_{user_id}_chart_model.pkl")
     meta_path = os.path.join(model_dir, f"user_{user_id}_chart_meta.json")
@@ -331,7 +259,7 @@ def learn_chart_outcomes(user_id):
                 meta = json.load(handle)
             if meta.get("fingerprint") == fingerprint:
                 model = joblib.load(model_path)
-                return {"ready": True, "model": model, "metrics": meta["metrics"], "features": list(keys)}
+                return {"model": model, "metrics": meta["metrics"], "features": list(keys)}
         except Exception:
             logger.warning("Could not load cached chart model for user %s; retraining.", user_id)
 
@@ -356,7 +284,7 @@ def learn_chart_outcomes(user_id):
     joblib.dump(model, model_path)
     with open(meta_path, "w", encoding="utf-8") as handle:
         json.dump({"fingerprint": fingerprint, "metrics": metrics}, handle)
-    return {"ready": True, "model": model, "metrics": metrics, "features": list(keys)}
+    return {"model": model, "metrics": metrics, "features": list(keys)}
 
 
 def predict_from_chart(user_id, parsed):
@@ -413,182 +341,3 @@ def compare_chart_outcomes(user_id):
             for i, key in enumerate(keys)
         ]
     }
-
-
-# ---------------------------------------------------------------------------
-# Adaptive SMC playbook: outcome-conditioned evidence, not generic rules.
-# ---------------------------------------------------------------------------
-
-SMC_PLAYBOOK_FEATURES = {
-    "trend_alignment": "Higher-timeframe alignment",
-    "structure_quality": "Market structure clarity",
-    "liquidity_sweep": "Liquidity sweep quality",
-    "bos_choch_confirmation": "BOS / CHoCH confirmation",
-    "order_block_quality": "Order block quality",
-    "fvg_quality": "Fair value gap quality",
-    "ob_fvg_retracement": "OB / FVG retracement",
-    "premium_discount_location": "Premium / discount location",
-    "entry_location": "Entry location",
-    "risk_reward_quality": "Risk-to-reward quality",
-}
-
-
-def _feature_band(value):
-    if value < 0.4:
-        return "weak"
-    if value > 0.6:
-        return "strong"
-    return "mixed"
-
-
-def build_smc_playbook(user_id, minimum_bucket_samples=8):
-    """Learn which SMC conditions correlate with this user's realised outcomes.
-
-    One latest chart analysis is used per trade. Session-specific features are
-    intentionally omitted because screenshots often do not prove session time.
-    """
-    raw_rows = (AIChartAnalysis.query.filter_by(user_id=user_id)
-                .filter(AIChartAnalysis.trade_id.isnot(None))
-                .order_by(AIChartAnalysis.created_at.asc()).all())
-    if not raw_rows:
-        return {"sample_size": 0, "minimum_bucket_samples": minimum_bucket_samples,
-                "baseline": None, "findings": [], "smc_score": None,
-                "message": "Link chart analyses to completed trades to start building your personal SMC playbook."}
-
-    trades = Trade.query.filter(Trade.user_id == user_id,
-                                Trade.id.in_([row.trade_id for row in raw_rows])).all()
-    all_trade_by_id = {trade.id: trade for trade in trades}
-    latest_by_trade = {}
-    for row in raw_rows:
-        linked = all_trade_by_id.get(row.trade_id)
-        if linked and linked.status == "closed" and linked.pnl is not None:
-            row.outcome_label = 1 if linked.pnl > 0 else 0 if linked.pnl < 0 else None
-            latest_by_trade[row.trade_id] = row
-    db.session.commit()
-    rows = list(latest_by_trade.values())
-    trade_by_id = {trade.id: trade for trade in trades
-                   if trade.status == "closed" and trade.pnl is not None and trade.pnl != 0}
-    observations = []
-    for row in rows:
-        trade = trade_by_id.get(row.trade_id)
-        if not trade:
-            continue
-        try:
-            features = json.loads(row.analysis_json).get("features", {})
-            clean = {key: _bounded(features.get(key), 0, 1, 0.5)
-                     for key in SMC_PLAYBOOK_FEATURES}
-            observations.append({"trade_id": trade.id, "pnl": float(trade.pnl),
-                                 "win": int(trade.pnl > 0), "features": clean,
-                                 "symbol": trade.symbol, "direction": trade.direction})
-        except (TypeError, ValueError, json.JSONDecodeError):
-            continue
-
-    if not observations:
-        return {"sample_size": 0, "minimum_bucket_samples": minimum_bucket_samples,
-                "baseline": None, "findings": [], "smc_score": None,
-                "message": "No linked, closed trades with non-zero recorded P&L are available yet."}
-
-    sample_size = len(observations)
-    baseline = {
-        "trades": sample_size,
-        "win_rate": round(100 * sum(item["win"] for item in observations) / sample_size, 1),
-        "expectancy": round(sum(item["pnl"] for item in observations) / sample_size, 2),
-    }
-
-    buckets = {}
-    for item in observations:
-        for key, label in SMC_PLAYBOOK_FEATURES.items():
-            band = _feature_band(item["features"][key])
-            buckets.setdefault((key, band), []).append(item)
-
-    findings = []
-    for (key, band), members in buckets.items():
-        if len(members) < minimum_bucket_samples:
-            continue
-        win_rate = 100 * sum(item["win"] for item in members) / len(members)
-        expectancy = sum(item["pnl"] for item in members) / len(members)
-        delta = win_rate - baseline["win_rate"]
-        if delta >= 10 and expectancy > baseline["expectancy"]:
-            signal = "favourable association"
-        elif delta <= -10 and expectancy < baseline["expectancy"]:
-            signal = "review / potential weakness"
-        else:
-            signal = "no clear edge yet"
-        findings.append({
-            "feature": label, "feature_key": key, "band": band,
-            "trades": len(members), "win_rate": round(win_rate, 1),
-            "expectancy": round(expectancy, 2), "win_rate_delta": round(delta, 1),
-            "signal": signal,
-        })
-    findings.sort(key=lambda item: (item["win_rate_delta"], item["trades"]), reverse=True)
-
-    # A simple transparent confluence score; it is not a prediction.
-    core_keys = ("trend_alignment", "structure_quality", "liquidity_sweep",
-                 "bos_choch_confirmation", "order_block_quality", "fvg_quality",
-                 "ob_fvg_retracement", "premium_discount_location", "entry_location")
-    score_groups = {"low": [], "medium": [], "high": []}
-    for item in observations:
-        score = sum(item["features"][key] for key in core_keys) / len(core_keys)
-        band = "low" if score < 0.4 else "high" if score > 0.7 else "medium"
-        score_groups[band].append(item)
-    score_summary = []
-    for band in ("low", "medium", "high"):
-        members = score_groups[band]
-        if members:
-            score_summary.append({
-                "band": band, "trades": len(members),
-                "win_rate": round(100 * sum(item["win"] for item in members) / len(members), 1),
-                "expectancy": round(sum(item["pnl"] for item in members) / len(members), 2),
-            })
-
-    return {
-        "sample_size": sample_size, "minimum_bucket_samples": minimum_bucket_samples,
-        "baseline": baseline, "findings": findings[:12],
-        "smc_score": {"description": "Average of nine visible SMC confluence scores; not a win probability.",
-                       "groups": score_summary},
-        "message": ("Associations are calculated from your linked trade history. They are descriptive, "
-                    "not proof that a condition causes a win. Small groups are hidden until they meet "
-                    f"the minimum of {minimum_bucket_samples} trades."),
-    }
-
-
-# ---------------------------------------------------------------------------
-# Single-setup SMC confluence view (used by the chart analysis detail page)
-# ---------------------------------------------------------------------------
-
-SMC_CORE_KEYS = (
-    "trend_alignment", "structure_quality", "liquidity_sweep",
-    "bos_choch_confirmation", "order_block_quality", "fvg_quality",
-    "ob_fvg_retracement", "premium_discount_location", "entry_location",
-)  # same nine factors build_smc_playbook() averages into its confluence score
-
-
-def confluence_score(features):
-    """Mean of the nine core SMC factor scores (0-1) and its low/medium/high band."""
-    features = features if isinstance(features, dict) else {}
-    values = [_bounded(features.get(key), 0, 1, 0.5) for key in SMC_CORE_KEYS]
-    score = sum(values) / len(values)
-    band = "low" if score < 0.4 else "high" if score > 0.7 else "medium"
-    return round(score, 3), band
-
-
-def score_smc_setup(user_id, parsed):
-    """Explain one analysed setup against the user's own SMC history.
-
-    Returns the factor-by-factor bands, the confluence score and, when the user has
-    enough linked closed trades, how setups in the same confluence band performed.
-    This is descriptive context, not a win probability.
-    """
-    features = (parsed or {}).get("features", {})
-    score, band = confluence_score(features)
-    playbook = build_smc_playbook(user_id)
-    groups = ((playbook.get("smc_score") or {}).get("groups")) or []
-    history = next((g for g in groups if g["band"] == band), None)
-    factors = [
-        {"name": label, "key": key, "score": round(_bounded(features.get(key), 0, 1, 0.5), 2),
-         "band": _feature_band(_bounded(features.get(key), 0, 1, 0.5))}
-        for key, label in SMC_PLAYBOOK_FEATURES.items()
-    ]
-    return {"score": score, "band": band, "history": history,
-            "baseline": playbook.get("baseline"), "factors": factors,
-            "sample_size": playbook.get("sample_size", 0)}
