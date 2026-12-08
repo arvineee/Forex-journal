@@ -56,7 +56,7 @@ build/
 dist/
 *.egg-info/
 
-config.py
+
 
 # Secrets and runtime data
 .env
