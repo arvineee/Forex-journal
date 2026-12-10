@@ -11,7 +11,7 @@
   </div>
 
   {% if error %}<div class="alert alert-danger">{{ error }}</div>{% endif %}
-  {% if current_user.username == 'smc_demo' %}
+  {% if current_user.username == 'smc_demo' and dummy_data_enabled %}
   <div class="alert alert-info small" role="alert">
     <strong>Demo account.</strong> The setups below use synthetic charts and simulated trades, so you can see the
     pipeline work without a Gemini key. Open any setup to replay its analysis. Win/loss outcomes were simulated with a

@@ -67,3 +67,20 @@ class AIChartAnalysis(db.Model):
 
     def __repr__(self):
         return f"<AIChartAnalysis {self.id} {self.symbol}>"
+
+
+class SMCSourceDocument(db.Model):
+    """Admin-managed SMC reference material, extracted for retrieval by AI."""
+    __tablename__ = "smc_source_documents"
+    id = db.Column(db.Integer, primary_key=True)
+    filename = db.Column(db.String(255), nullable=False)
+    file_type = db.Column(db.String(10), nullable=False)
+    extracted_text = db.Column(db.Text, nullable=False)
+    status = db.Column(db.String(30), default="processed", nullable=False)
+    uploaded_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+class AppSetting(db.Model):
+    __tablename__ = "app_settings"
+    id = db.Column(db.Integer, primary_key=True)
+    key = db.Column(db.String(100), unique=True, nullable=False)
+    value = db.Column(db.String(500), nullable=False)

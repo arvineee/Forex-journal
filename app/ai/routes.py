@@ -242,8 +242,14 @@ def chart_lab():
         if changed:
             db.session.commit()
 
-    recent = (AIChartAnalysis.query.filter_by(user_id=current_user.id)
-              .order_by(AIChartAnalysis.created_at.desc()).limit(40).all())
+    recent_query = AIChartAnalysis.query.filter_by(user_id=current_user.id)
+    # The seeded sample account is the only synthetic chart dataset in this project.
+    if current_user.username == 'smc_demo':
+        from .models import AppSetting
+        setting = AppSetting.query.filter_by(key='dummy_data_enabled').first()
+        if setting and setting.value == 'false':
+            recent_query = recent_query.filter(AIChartAnalysis.id < 0)
+    recent = recent_query.order_by(AIChartAnalysis.created_at.desc()).limit(40).all()
     closed_trades = (Trade.query.filter_by(user_id=current_user.id, status='closed')
                      .order_by(Trade.entry_time.desc()).limit(100).all())
     learning = learn_chart_outcomes(current_user.id)

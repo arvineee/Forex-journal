@@ -1,0 +1,42 @@
+FOREX JOURNAL — SMC ADMIN UPDATE
+================================
+
+This archive contains the updated Flask application package under app/.
+It is intended to be extracted into the project root so that the files land
+in ~/Forex-journal/app/ (not directly into ~/Forex-journal/).
+
+1. Back up your database and current app directory first.
+2. Upload this ZIP to PythonAnywhere and extract it from ~/Forex-journal:
+
+   unzip -o forex_journal_smc_admin_update.zip
+
+   The archive contains app/... paths, so this replaces the application package.
+3. Install document parsers in the SAME Python environment used by the web app:
+
+   python -m pip install pypdf python-docx
+
+4. Check that the app imports before migrating:
+
+   python -c "from run import app; print('Flask application loaded')"
+
+5. Create/apply the migration using the project's actual Flask entry point.
+   First inspect existing migrations; do not create duplicate migrations if the
+   SMC tables already exist. Typical command for this project:
+
+   python -m flask --app run:app db migrate -m "add SMC knowledge centre"
+   python -m flask --app run:app db upgrade
+
+6. In PythonAnywhere Web tab, reload the web app. Log in as an account whose
+   users.is_admin value is true. Open /admin/knowledge or click “SMC Knowledge”
+   in the navigation / “SMC Knowledge & Settings” on the admin users page.
+
+IMPORTANT
+---------
+- This package does not include or overwrite config.py, run.py, your WSGI file,
+  environment variables, or your database. Keep those existing deployment files.
+- The old top-level project-root email.py conflicts with Python's standard
+  library email package. Keep it renamed (for example email.py.backup); do not
+  restore it. The application email helper now lives at app/email_service.py.
+- PDF files must contain selectable text. Scanned PDFs need OCR before upload.
+- The demo-data switch stores an application setting; it does not delete records.
+  Review dashboard/seed code before assuming every pre-seeded record is filtered.

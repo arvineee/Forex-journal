@@ -6,7 +6,7 @@ from app import db
 from app.auth import auth_bp
 from app.models import User, LoginActivity
 from app.auth.forms import LoginForm, RegistrationForm, RequestResetForm, ResetPasswordForm
-from app.email import send_reset_email
+from app.email_service import send_reset_email
 from flask_wtf.csrf import validate_csrf
 from wtforms.validators import ValidationError
 

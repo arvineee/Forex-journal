@@ -34,7 +34,9 @@ def create_app(config_class=Config):
 
     @app.context_processor
     def inject_csrf_token():
-        return {'csrf_token': generate_csrf}
+        from app.ai.models import AppSetting
+        setting = AppSetting.query.filter_by(key='dummy_data_enabled').first()
+        return {'csrf_token': generate_csrf, 'dummy_data_enabled': (setting.value == 'true') if setting else True}
 
     @app.template_filter('datetimeformat')
     def datetimeformat(value, format='%Y-%m-%d %H:%M'):

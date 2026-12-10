@@ -12,7 +12,7 @@ from typing import List, Dict, Any, Optional
 from flask import current_app
 from app import db
 from app.models import Trade, TradingStrategy
-from app.ai.models import AIInsight, AILearningLog, AIChartAnalysis
+from app.ai.models import AIInsight, AILearningLog, AIChartAnalysis, SMCSourceDocument
 from app.ai.plan_review import review_plan, summarise_reviews
 import numpy as np
 
@@ -295,6 +295,26 @@ You have access to the following live snapshot of this trader's journal:
 """.strip()
 
 
+
+def _retrieve_smc_knowledge(user_message: str, limit: int = 8) -> str:
+    """Simple local keyword retrieval over admin-uploaded references."""
+    docs = SMCSourceDocument.query.order_by(SMCSourceDocument.uploaded_at.desc()).all()
+    if not docs:
+        return "No admin-uploaded SMC reference documents are currently available."
+    terms = {w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", user_message)}
+    ranked = []
+    for doc in docs:
+        chunks = [doc.extracted_text[i:i+1800] for i in range(0, len(doc.extracted_text), 1400)]
+        for chunk in chunks:
+            words = set(w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", chunk))
+            score = len(terms & words)
+            if score:
+                ranked.append((score, doc.filename, chunk))
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    if not ranked:
+        return "Uploaded SMC references exist, but no passage matched the current question."
+    return "\n\n".join(f"SOURCE: {name} (relevance {score})\n{chunk}" for score, name, chunk in ranked[:limit])
+
 # ---------------------------------------------------------------------------
 # Main chatbot class
 # ---------------------------------------------------------------------------
@@ -327,7 +347,8 @@ class ForexChatbot:
 
         try:
             trading_context = _build_trading_context(self.user_id)
-            system = SYSTEM_PROMPT.format(trading_context=trading_context)
+            smc_context = _retrieve_smc_knowledge(message)
+            system = SYSTEM_PROMPT.format(trading_context=trading_context) + "\n\n=== ADMIN-UPLOADED SMC KNOWLEDGE (retrieved excerpts) ===\n" + smc_context + "\n\nUse these excerpts as source material, cite document filenames in explanations, distinguish source claims from your own inference, identify contradictions or missing context, and never claim a setup is certain. If the documents do not support a claim, say so."
             reply_text = self._call_gemini(system, history)
         except Exception as exc:
             logger.error("Gemini call failed for user %s: %s", self.user_id, exc)
